@@ -105,7 +105,7 @@ Turn Nook back on under **Privacy & Security → Accessibility** after each buil
 | Brightness | `DisplayServices` (private framework) |
 | Calendar and to-dos | EventKit |
 | Weather | ipinfo.io or Open-Meteo's city search, then the Open-Meteo forecast |
-| Notifications | Reads Notification Center's banner through Accessibility, then closes it (best effort) |
+| Notifications | Reads Notification Center's banner through Accessibility; macOS still shows and keeps it (best effort) |
 | Lyrics | The LRCLIB API, sent the song title and artist |
 | Bluetooth | `system_profiler SPBluetoothDataType` every 5 seconds |
 | System | `host_statistics` (CPU, memory) and the volume's free space |

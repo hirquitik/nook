@@ -562,19 +562,12 @@ enum Banners {
         return own + (attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? []).flatMap { texts($0, depth + 1) }
     }
 
-    // Reads the banner on screen and closes it, so it only shows in the notch.
-    static func take() -> (app: String, title: String, body: String)? {
+    // Reads the banner on screen; macOS still shows it and keeps it in Notification Center.
+    static func current() -> (app: String, title: String, body: String)? {
         guard let nc = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.notificationcenterui").first else { return nil }
         for w in attr(AXUIElementCreateApplication(nc.processIdentifier), kAXWindowsAttribute) as? [AXUIElement] ?? [] {
             guard let b = find(w, 0) else { continue }
-            let found = banner(attr(b, kAXDescriptionAttribute) as? String ?? "", texts(b))
-            var names: CFArray?
-            AXUIElementCopyActionNames(b, &names)
-            // Banners name their actions like "Name:Close\nTarget:…"; closing also clears it from Notification Center.
-            if let close = (names as? [String])?.first(where: { $0.contains("Close") || $0 == "AXCancel" }) {
-                AXUIElementPerformAction(b, close as CFString)
-            }
-            return found
+            return banner(attr(b, kAXDescriptionAttribute) as? String ?? "", texts(b))
         }
         return nil
     }
@@ -1277,7 +1270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.hover() }
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.model.tick() }
         Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.model.loadCalendar() }
-        Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.readBanner() }  // fast, so the banner barely shows
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.readBanner() }
         model.loadCalendar()
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.model.refresh()
@@ -1335,7 +1328,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard tap != nil, !readingBanner else { return }  // needs Accessibility, like the event tap; one read at a time
         readingBanner = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let b = Banners.take()
+            let b = Banners.current()
             DispatchQueue.main.async {
                 self?.readingBanner = false
                 guard let self, let b else { self?.lastBanner = ""; return }
