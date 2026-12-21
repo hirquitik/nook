@@ -3,10 +3,58 @@ import AppKit
 import SwiftUI
 import CoreAudio
 import AudioToolbox
+import EventKit
+import CoreLocation
+import UniformTypeIdentifiers
 
 // position and duration in seconds; at is when position was read, so the bar can move between reads.
 typealias Track = (app: String, title: String, artist: String, playing: Bool, position: Double, duration: Double, at: Date)
+typealias Device = (name: String, battery: Int?)
 let playerQueue = DispatchQueue(label: "nook.player")  // AppleScript can block for seconds: never on main
+var notch = CGSize(width: 200, height: 32)  // real size is set at launch
+
+enum Page: String, CaseIterable {
+    case media = "Media", calendar = "Calendar", weather = "Weather", timer = "Timer"
+    case notes = "Notes", shelf = "Shelf", bluetooth = "Bluetooth", system = "System"
+    var icon: String {
+        switch self {
+        case .media: "music.note"
+        case .calendar: "calendar"
+        case .weather: "cloud.sun.fill"
+        case .timer: "timer"
+        case .notes: "note.text"
+        case .shelf: "tray.full.fill"
+        case .bluetooth: "headphones"
+        case .system: "cpu"
+        }
+    }
+}
+
+struct Pomodoro {
+    var end: Date? = nil  // set while running
+    var left: Double = 25 * 60  // seconds left while paused
+    var onBreak = false
+    var length: Double { onBreak ? 5 * 60 : 25 * 60 }
+    func remaining(_ now: Date) -> Double { end.map { max(0, $0.timeIntervalSince(now)) } ?? left }
+}
+
+struct Forecast: Decodable {
+    struct Now: Decodable { let temperature_2m: Double; let weather_code: Int }
+    struct Hours: Decodable { let time: [String]; let temperature_2m: [Double]; let weather_code: [Int] }
+    struct Days: Decodable { let temperature_2m_max: [Double]; let temperature_2m_min: [Double] }
+    let current: Now, hourly: Hours, daily: Days
+}
+
+final class Locator: NSObject, CLLocationManagerDelegate {
+    let manager = CLLocationManager()
+    var got: ((CLLocation) -> Void)?
+    override init() { super.init(); manager.delegate = self }
+    func locationManagerDidChangeAuthorization(_ m: CLLocationManager) {
+        if m.authorizationStatus == .authorizedAlways { m.requestLocation() }
+    }
+    func locationManager(_ m: CLLocationManager, didUpdateLocations l: [CLLocation]) { if let l = l.last { got?(l) } }
+    func locationManager(_ m: CLLocationManager, didFailWithError e: Error) {}
+}
 
 final class Model: ObservableObject {
     @Published var expanded = false
@@ -15,7 +63,50 @@ final class Model: ObservableObject {
     @Published var art: NSImage? = nil
     var skipEdge = Edge.trailing  // read by the slide animation when the song changes
     @Published var hud: (icon: String, level: Float, label: String)? = nil
+    @Published var page: Page? = nil { didSet { if let page { lastPage = page; load(page) } } }
+    var lastPage = Page.calendar
+    @Published var snap: Int? = nil  // window snap: hovered tile, -1 for none, nil when not dragging a window
+    @Published var shelf = (UserDefaults.standard.stringArray(forKey: "shelf") ?? []).map { URL(fileURLWithPath: $0) } {
+        didSet { UserDefaults.standard.set(shelf.map(\.path), forKey: "shelf") }
+    }
+    @Published var events: [EKEvent] = []
+    @Published var reminders: [EKReminder] = []
+    @Published var forecast: Forecast? = nil
+    @Published var city = ""
+    @Published var devices: [Device] = []
+    @Published var stats = (cpu: 0.0, ram: 0.0, disk: 0.0)
+    @Published var pomodoro = Pomodoro()
     private var key = ""
+    private var hideHUD: DispatchWorkItem?
+    private var devicesLoaded = false
+    private var ticks: [UInt32] = [0, 0, 0, 0]
+    private var weatherAt = Date.distantPast
+    let store = EKEventStore()
+    let locator = Locator()
+
+    init() {
+        NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: store, queue: .main) { [weak self] _ in
+            self?.loadCalendar()
+        }
+    }
+
+    func load(_ p: Page) {
+        switch p {
+        case .calendar: loadCalendar()
+        case .weather: loadWeather()
+        case .system: sampleStats()
+        default: break
+        }
+    }
+
+    func showHUD(_ icon: String, _ level: Float, _ label: String) {
+        hud = (icon, level, label)
+        hideHUD?.cancel()
+        hideHUD = DispatchWorkItem { [weak self] in self?.hud = nil }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: hideHUD!)
+    }
+
+    // MARK: Media
 
     func refresh() {
         playerQueue.async { let t = Player.current(); DispatchQueue.main.async { self.apply(t) } }
@@ -41,6 +132,133 @@ final class Model: ObservableObject {
         guard let t = track else { return }
         track = (t.app, t.title, t.artist, t.playing, seconds, t.duration, Date())  // move the bar now, not on the next read
         Player.send(t.app, "set player position to \(Int(seconds))")  // Int: a decimal comma would break the script
+    }
+
+    // MARK: Calendar and to-dos (macOS Calendar and Reminders)
+
+    func loadCalendar() {
+        store.requestFullAccessToEvents { ok, _ in
+            guard ok else { return }
+            let now = Date()
+            let ev = self.store.events(matching: self.store.predicateForEvents(withStart: now, end: now + 2 * 86400, calendars: nil))
+            DispatchQueue.main.async { self.events = Array(ev.sorted { $0.startDate < $1.startDate }.prefix(3)) }
+        }
+        store.requestFullAccessToReminders { ok, _ in
+            guard ok else { return }
+            self.store.fetchReminders(matching: self.store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: nil)) { r in
+                DispatchQueue.main.async { self.reminders = Array((r ?? []).prefix(4)) }
+            }
+        }
+    }
+
+    func complete(_ r: EKReminder) {
+        r.isCompleted = true
+        try? store.save(r, commit: true)
+        reminders.removeAll { $0 == r }
+    }
+
+    func deleteReminder(_ r: EKReminder) {
+        try? store.remove(r, commit: true)
+        reminders.removeAll { $0 == r }
+    }
+
+    func addReminder(_ title: String) {
+        guard !title.isEmpty, let list = store.defaultCalendarForNewReminders() else { return }
+        let r = EKReminder(eventStore: store)
+        r.title = title
+        r.calendar = list
+        try? store.save(r, commit: true)
+        loadCalendar()
+    }
+
+    // MARK: Weather (Open-Meteo, no key)
+
+    func loadWeather() {
+        guard Date().timeIntervalSince(weatherAt) > 1800 else { return }
+        locator.got = { [weak self] in self?.fetchWeather($0) }
+        if locator.manager.authorizationStatus == .notDetermined { locator.manager.requestWhenInUseAuthorization() }
+        else { locator.manager.requestLocation() }
+    }
+
+    func fetchWeather(_ loc: CLLocation) {
+        let c = loc.coordinate, unit = Locale.current.measurementSystem == .us ? "&temperature_unit=fahrenheit" : ""
+        let url = URL(string: "https://api.open-meteo.com/v1/forecast?latitude=\(c.latitude)&longitude=\(c.longitude)&current=temperature_2m,weather_code&hourly=temperature_2m,weather_code&forecast_hours=6&daily=temperature_2m_max,temperature_2m_min&forecast_days=1&timezone=auto\(unit)")!
+        URLSession.shared.dataTask(with: url) { d, _, _ in
+            let f = d.flatMap { try? JSONDecoder().decode(Forecast.self, from: $0) }
+            DispatchQueue.main.async { if let f { self.forecast = f; self.weatherAt = Date() } }
+        }.resume()
+        CLGeocoder().reverseGeocodeLocation(loc) { p, _ in DispatchQueue.main.async { self.city = p?.first?.locality ?? "" } }
+    }
+
+    // MARK: Pomodoro
+
+    func toggleTimer() {
+        if let e = pomodoro.end { pomodoro.left = max(0, e.timeIntervalSinceNow); pomodoro.end = nil }
+        else { pomodoro.end = Date() + pomodoro.left }
+    }
+
+    // Called every second.
+    func tick() {
+        if page == .system { sampleStats() }
+        guard let e = pomodoro.end, e <= Date() else { return }
+        NSSound(named: "Glass")?.play()
+        pomodoro.onBreak.toggle()
+        pomodoro.left = pomodoro.length
+        pomodoro.end = Date() + pomodoro.left
+        showHUD(pomodoro.onBreak ? "cup.and.saucer.fill" : "timer", 1, pomodoro.onBreak ? "Break time" : "Back to focus")
+    }
+
+    // MARK: Bluetooth
+
+    func loadDevices() {
+        DispatchQueue.global(qos: .utility).async {
+            let p = Process(), out = Pipe()
+            p.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+            p.arguments = ["SPBluetoothDataType", "-json"]
+            p.standardOutput = out
+            guard (try? p.run()) != nil else { return }
+            let list = bluetoothDevices(out.fileHandleForReading.readDataToEndOfFile())
+            DispatchQueue.main.async { self.setDevices(list) }
+        }
+    }
+
+    private func setDevices(_ list: [Device]) {
+        if devicesLoaded {
+            for d in list {
+                let old = devices.first { $0.name == d.name }
+                let level = Float(d.battery ?? 100) / 100
+                if old == nil { showHUD("headphones", level, "\(d.name) connected") }
+                else if let b = d.battery, b <= 20, (old?.battery ?? 100) > 20 { showHUD("battery.25", level, "\(d.name) battery low") }
+            }
+        }
+        devicesLoaded = true
+        devices = list
+    }
+
+    // MARK: System monitor
+
+    func sampleStats() {
+        var cpu = host_cpu_load_info(), n = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.size / 4)
+        _ = withUnsafeMutablePointer(to: &cpu) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(n)) { host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &n) } }
+        let t = [cpu.cpu_ticks.0, cpu.cpu_ticks.1, cpu.cpu_ticks.2, cpu.cpu_ticks.3]  // user, system, idle, nice
+        let d = zip(t, ticks).map { Double($0 &- $1) }
+        ticks = t
+        var vm = vm_statistics64(), m = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / 4)
+        _ = withUnsafeMutablePointer(to: &vm) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(m)) { host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &m) } }
+        // Same sum as Activity Monitor's "Memory Used": app memory + wired + compressed.
+        let pages = max(0, Int(vm.internal_page_count) - Int(vm.purgeable_count)) + Int(vm.wire_count) + Int(vm.compressor_page_count)
+        let v = try? URL(fileURLWithPath: "/").resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey])
+        stats = ((d[0] + d[1] + d[3]) / max(1, d.reduce(0, +)),
+                 Double(pages * Int(getpagesize())) / Double(ProcessInfo.processInfo.physicalMemory),
+                 1 - Double(v?.volumeAvailableCapacityForImportantUsage ?? 0) / Double(max(1, v?.volumeTotalCapacity ?? 1)))
+    }
+
+    // MARK: Layout
+
+    var size: CGSize {
+        if page != nil || snap != nil { return CGSize(width: 600, height: 230) }
+        if expanded { return CGSize(width: notch.width * 1.2, height: notch.height * 1.2) }
+        return CGSize(width: hud != nil ? notch.width + 200 : notch.width, height: notch.height)
     }
 }
 
@@ -174,6 +392,68 @@ func clock(_ s: Double) -> String { Duration.seconds(Int(s)).formatted(.time(pat
 // dx is finger travel in points: swipe left for next, right for previous.
 func swipeCommand(_ dx: CGFloat) -> String? { dx < -60 ? "next track" : dx > 60 ? "previous track" : nil }
 
+func dayProgress(_ d: Date) -> Double { d.timeIntervalSince(Calendar.current.startOfDay(for: d)) / 86400 }
+
+// WMO weather codes from Open-Meteo.
+func weatherIcon(_ c: Int) -> String {
+    switch c {
+    case 0: "sun.max.fill"
+    case 1...3: "cloud.sun.fill"
+    case 45, 48: "cloud.fog.fill"
+    case 71...77, 85, 86: "cloud.snow.fill"
+    case 95...: "cloud.bolt.rain.fill"
+    default: "cloud.rain.fill"
+    }
+}
+
+// Connected devices from `system_profiler SPBluetoothDataType -json`, with the lowest battery
+// (AirPods report left, right and case separately).
+func bluetoothDevices(_ d: Data) -> [Device] {
+    guard let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+          let list = (j["SPBluetoothDataType"] as? [[String: Any]])?.first?["device_connected"] as? [[String: [String: Any]]]
+    else { return [] }
+    return list.flatMap { $0.map { name, v in
+        (name, ["device_batteryLevelMain", "device_batteryLevelLeft", "device_batteryLevelRight"]
+            .compactMap { (v[$0] as? String).flatMap { Int($0.dropLast()) } }.min())
+    } }
+}
+
+// Window snap layouts: x, y from the top, width, height as parts of the usable screen.
+let snapTiles: [(name: String, r: CGRect)] = [
+    ("Left half", CGRect(x: 0, y: 0, width: 0.5, height: 1)), ("Right half", CGRect(x: 0.5, y: 0, width: 0.5, height: 1)),
+    ("Full screen", CGRect(x: 0, y: 0, width: 1, height: 1)),
+    ("Left third", CGRect(x: 0, y: 0, width: 1 / 3, height: 1)), ("Center third", CGRect(x: 1 / 3, y: 0, width: 1 / 3, height: 1)),
+    ("Right third", CGRect(x: 2 / 3, y: 0, width: 1 / 3, height: 1)),
+    ("Top left", CGRect(x: 0, y: 0, width: 0.5, height: 0.5)), ("Top right", CGRect(x: 0.5, y: 0, width: 0.5, height: 0.5)),
+    ("Bottom left", CGRect(x: 0, y: 0.5, width: 0.5, height: 0.5)), ("Bottom right", CGRect(x: 0.5, y: 0.5, width: 0.5, height: 0.5)),
+]
+
+// Accessibility puts the origin at the top left of the main screen; Cocoa at the bottom left.
+func snapFrame(_ u: CGRect, visible v: CGRect, mainHeight h: CGFloat) -> CGRect {
+    CGRect(x: v.minX + u.minX * v.width, y: h - v.maxY + u.minY * v.height, width: u.width * v.width, height: u.height * v.height)
+}
+
+func axWindow() -> AXUIElement? {
+    guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+    var w: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute as CFString, &w) == .success else { return nil }
+    return (w as! AXUIElement)
+}
+
+func axPosition(_ w: AXUIElement) -> CGPoint {
+    var v: CFTypeRef?, p = CGPoint.zero
+    if AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &v) == .success { AXValueGetValue(v as! AXValue, .cgPoint, &p) }
+    return p
+}
+
+func axSetFrame(_ w: AXUIElement, _ r: CGRect) {
+    var p = r.origin, s = r.size
+    for _ in 0..<2 {  // twice: resizing can push the window back, so place it again
+        AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &p)!)
+        AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &s)!)
+    }
+}
+
 var tap: CFMachPort?
 
 // Swallows volume and brightness keys so the macOS pop-ups never show; Nook shows its own instead.
@@ -196,32 +476,294 @@ let tapCallback: CGEventTapCallBack = { _, type, event, _ in
 
 struct IslandView: View {
     @ObservedObject var m: Model
-    let notch: CGSize
-    var open: Bool { m.expanded && m.track != nil }
-    var width: CGFloat { open ? 440 : m.expanded ? notch.width * 1.2 : m.hud != nil ? notch.width + 200 : notch.width }
-    var height: CGFloat { open ? 175 : m.expanded ? notch.height * 1.2 : notch.height }
+    @AppStorage("notes") var notes = ""
+    @State var newTodo = ""
 
     var body: some View {
+        let open = m.page != nil || m.snap != nil
         VStack(spacing: 0) {
             ZStack(alignment: .top) {
-                UnevenRoundedRectangle(bottomLeadingRadius: open ? 28 : 10,
-                                       bottomTrailingRadius: open ? 28 : 10)
-                    .fill(.black)
-                if open {
-                    PlayerView(m: m).padding(.top, notch.height + 6).padding(.horizontal, 20).transition(.opacity)
-                } else if !m.expanded, let h = m.hud {
+                UnevenRoundedRectangle(bottomLeadingRadius: open ? 28 : 10, bottomTrailingRadius: open ? 28 : 10).fill(.black)
+                if let s = m.snap {
+                    snapView(s).padding(.top, notch.height + 10).padding(.horizontal, 20).transition(.opacity)
+                } else if let p = m.page {
+                    VStack(spacing: 10) {
+                        tabBar
+                        content(p).frame(maxHeight: .infinity)
+                    }
+                    .padding(.horizontal, 20).padding(.bottom, 14).transition(.opacity)
+                } else if m.expanded {
+                    // Hover only grows the notch; a click opens the last page.
+                    Color.clear.contentShape(Rectangle()).onTapGesture { m.page = m.lastPage }
+                        .accessibilityAddTraits(.isButton).accessibilityLabel("Open Nook")
+                } else if let h = m.hud {
                     hud(h).transition(.opacity)
                 }
             }
-            .frame(width: width, height: height)
+            .frame(width: m.size.width, height: m.size.height)
             .clipped()
-            .animation(.spring(response: 0.35, dampingFraction: 0.8), value: width)
-            .animation(.spring(response: 0.35, dampingFraction: 0.8), value: height)
+            .animation(.spring(response: 0.35, dampingFraction: 0.8), value: m.size)
+            .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+                for p in providers {
+                    _ = p.loadObject(ofClass: URL.self) { u, _ in
+                        if let u { DispatchQueue.main.async { if !m.shelf.contains(u) { m.shelf.append(u) } } }
+                    }
+                }
+                m.page = .shelf
+                return true
+            }
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity)
         .foregroundStyle(.white)
         .contextMenu { Button("Quit Nook") { NSApp.terminate(nil) } }
+    }
+
+    // Four page buttons on each side of the camera.
+    var tabBar: some View {
+        HStack(spacing: 0) {
+            tabs(Page.allCases.prefix(4))
+            Color.clear.frame(width: notch.width)
+            tabs(Page.allCases.suffix(4))
+        }
+        .frame(height: notch.height)
+    }
+
+    func tabs(_ ps: ArraySlice<Page>) -> some View {
+        HStack(spacing: 4) {
+            ForEach(ps, id: \.self) { p in
+                Button { m.page = p } label: {
+                    Image(systemName: p.icon).frame(width: 34, height: 24)
+                        .background(m.page == p ? .white.opacity(0.2) : .clear, in: Capsule())
+                }
+                .buttonStyle(.plain).accessibilityLabel(p.rawValue)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder func content(_ p: Page) -> some View {
+        switch p {
+        case .media:
+            if m.track != nil { PlayerView(m: m) } else { empty("Nothing playing in Music or Spotify") }
+        case .calendar: calendar
+        case .weather: weather
+        case .timer: timer
+        case .notes:
+            TextEditor(text: $notes).font(.body).scrollContentBackground(.hidden)
+                .padding(8).background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+        case .shelf: shelf
+        case .bluetooth: bluetooth
+        case .system: system
+        }
+    }
+
+    func empty(_ s: String) -> some View { Text(s).foregroundStyle(.gray).frame(maxWidth: .infinity, maxHeight: .infinity) }
+
+    var calendar: some View {
+        VStack(spacing: 10) {
+            HStack(alignment: .top, spacing: 20) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Upcoming").font(.caption).foregroundStyle(.gray)
+                    if m.events.isEmpty { Text("No events in the next 2 days").font(.callout).foregroundStyle(.gray) }
+                    ForEach(m.events, id: \.eventIdentifier) { e in
+                        HStack {
+                            Capsule().fill(Color(cgColor: e.calendar.cgColor)).frame(width: 3, height: 26)
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(e.title ?? "").font(.callout).lineLimit(1)
+                                Text(e.isAllDay ? "All day" : e.startDate.formatted(.dateTime.weekday().hour().minute()))
+                                    .font(.caption).foregroundStyle(.gray)
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("To do").font(.caption).foregroundStyle(.gray)
+                    ForEach(m.reminders, id: \.calendarItemIdentifier) { r in
+                        HStack {
+                            Button { m.complete(r) } label: { Image(systemName: "circle") }
+                                .buttonStyle(.plain).accessibilityLabel("Complete \(r.title ?? "")")
+                            Text(r.title ?? "").font(.callout).lineLimit(1)
+                        }
+                        .contextMenu { Button("Delete") { m.deleteReminder(r) } }
+                    }
+                    TextField("Add a to-do", text: $newTodo).textFieldStyle(.plain).font(.callout)
+                        .onSubmit { m.addReminder(newTodo); newTodo = "" }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Spacer(minLength: 0)
+            TimelineView(.periodic(from: .now, by: 60)) { c in
+                let p = dayProgress(c.date)
+                HStack {
+                    Text("Today")
+                    ProgressView(value: p).tint(.white)
+                    Text("\(Int(p * 100))%").monospacedDigit()
+                }
+                .font(.caption).foregroundStyle(.white.opacity(0.7))
+                .accessibilityElement().accessibilityLabel("\(Int(p * 100)) percent of today has passed")
+            }
+        }
+    }
+
+    @ViewBuilder var weather: some View {
+        if let f = m.forecast {
+            HStack(spacing: 24) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(m.city).font(.headline)
+                    HStack {
+                        Image(systemName: weatherIcon(f.current.weather_code)).symbolRenderingMode(.multicolor).font(.largeTitle)
+                        Text("\(Int(f.current.temperature_2m.rounded()))°").font(.system(size: 44, weight: .light))
+                    }
+                    Text("H \(Int(f.daily.temperature_2m_max.first ?? 0))°  L \(Int(f.daily.temperature_2m_min.first ?? 0))°")
+                        .font(.callout).foregroundStyle(.gray)
+                }
+                Spacer()
+                ForEach(f.hourly.time.indices, id: \.self) { i in
+                    VStack(spacing: 8) {
+                        Text(f.hourly.time[i].suffix(5).prefix(2)).font(.caption).foregroundStyle(.gray)
+                        Image(systemName: weatherIcon(f.hourly.weather_code[i])).symbolRenderingMode(.multicolor)
+                        Text("\(Int(f.hourly.temperature_2m[i].rounded()))°").font(.callout)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        } else if m.locator.manager.authorizationStatus == .denied {
+            empty("Turn on Location for Nook in System Settings → Privacy & Security")
+        } else {
+            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    var timer: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { c in
+            let t = m.pomodoro, left = t.remaining(c.date)
+            HStack(spacing: 30) {
+                ZStack {
+                    Circle().stroke(.white.opacity(0.2), lineWidth: 8)
+                    Circle().trim(from: 0, to: 1 - left / t.length)
+                        .stroke(t.onBreak ? .green : .orange, style: StrokeStyle(lineWidth: 8, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                    Text(clock(left)).font(.title2.monospacedDigit())
+                }
+                .frame(width: 130, height: 130)
+                .accessibilityElement().accessibilityLabel("\(clock(left)) left")
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(t.onBreak ? "Break" : "Focus").font(.title3.bold())
+                    HStack(spacing: 18) {
+                        Button { m.toggleTimer() } label: { Image(systemName: t.end == nil ? "play.fill" : "pause.fill").font(.title2) }
+                            .buttonStyle(.plain).accessibilityLabel(t.end == nil ? "Start" : "Pause")
+                        Button { m.pomodoro = Pomodoro() } label: { Image(systemName: "arrow.counterclockwise").font(.title2) }
+                            .buttonStyle(.plain).accessibilityLabel("Reset")
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    @ViewBuilder var shelf: some View {
+        if m.shelf.isEmpty {
+            empty("Drop files on the notch to keep them here")
+        } else {
+            HStack(spacing: 16) {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 12) {
+                        ForEach(m.shelf, id: \.self) { u in
+                            VStack(spacing: 4) {
+                                Image(nsImage: NSWorkspace.shared.icon(forFile: u.path)).resizable().frame(width: 52, height: 52)
+                                Text(u.lastPathComponent).font(.caption2).lineLimit(1).frame(width: 70)
+                            }
+                            .onDrag { NSItemProvider(contentsOf: u) ?? NSItemProvider() }  // drag out to use the file
+                            .contextMenu {
+                                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([u]) }
+                                Button("Remove from shelf") { m.shelf.removeAll { $0 == u } }
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                    }
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    Button { NSSharingService(named: .sendViaAirDrop)?.perform(withItems: m.shelf) } label: { Label("AirDrop", systemImage: "airplayaudio") }
+                    Button { zip(m.shelf) } label: { Label("Zip", systemImage: "doc.zipper") }
+                    Button { m.shelf = [] } label: { Label("Clear", systemImage: "xmark.circle") }
+                }
+                .buttonStyle(.plain).font(.callout)
+            }
+        }
+    }
+
+    // Each file becomes name.zip next to it, then joins the shelf.
+    func zip(_ urls: [URL]) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            for u in urls where u.pathExtension != "zip" {
+                let out = u.appendingPathExtension("zip"), p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                p.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", u.path, out.path]
+                guard (try? p.run()) != nil else { continue }
+                p.waitUntilExit()
+                if p.terminationStatus == 0 { DispatchQueue.main.async { if !m.shelf.contains(out) { m.shelf.append(out) } } }
+            }
+        }
+    }
+
+    @ViewBuilder var bluetooth: some View {
+        if m.devices.isEmpty {
+            empty("No Bluetooth devices connected")
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(m.devices, id: \.name) { d in
+                    HStack {
+                        Text(d.name).lineLimit(1)
+                        Spacer()
+                        if let b = d.battery {
+                            ProgressView(value: Double(b) / 100).tint(b <= 20 ? .red : .green).frame(width: 80)
+                            Text("\(b)%").monospacedDigit().frame(width: 40, alignment: .trailing)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    var system: some View {
+        HStack(spacing: 50) {
+            gauge("CPU", m.stats.cpu)
+            gauge("Memory", m.stats.ram)
+            gauge("Disk", m.stats.disk)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    func gauge(_ name: String, _ v: Double) -> some View {
+        VStack(spacing: 8) {
+            Gauge(value: min(1, max(0, v))) { Text(name) } currentValueLabel: { Text("\(Int(v * 100))") }
+                .gaugeStyle(.accessoryCircularCapacity).tint(v > 0.85 ? .red : .white).scaleEffect(1.3)
+            Text(name).font(.caption).foregroundStyle(.gray).padding(.top, 6)
+        }
+        .accessibilityElement().accessibilityLabel("\(name) \(Int(v * 100)) percent")
+    }
+
+    // Layout tiles; the one under the pointer lights up.
+    func snapView(_ sel: Int) -> some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                ForEach(snapTiles.indices, id: \.self) { i in
+                    GeometryReader { g in
+                        let r = snapTiles[i].r
+                        RoundedRectangle(cornerRadius: 3).fill(i == sel ? .white : .white.opacity(0.5))
+                            .frame(width: g.size.width * r.width - 2, height: g.size.height * r.height - 2)
+                            .offset(x: g.size.width * r.minX + 1, y: g.size.height * r.minY + 1)
+                    }
+                    .frame(height: 34)
+                    .background(.white.opacity(i == sel ? 0.25 : 0.1), in: RoundedRectangle(cornerRadius: 5))
+                }
+            }
+            Text(snapTiles.indices.contains(sel) ? snapTiles[sel].name : "Move onto a layout").font(.callout).foregroundStyle(.gray)
+        }
     }
 
     // Icon on the left of the notch, level bar on the right.
@@ -365,38 +907,42 @@ func showAboveLockScreen(_ w: NSWindow) {
     _ = add(c, space, [NSNumber(value: w.windowNumber)] as CFArray, 7)
 }
 
+// Borderless panels can't take typing by default; notes and to-dos need it.
+final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = Model()
     var panel: NSPanel!
     var lockPanel: NSPanel!
+    var screen: NSScreen!
     var swipeX: CGFloat = 0
-    var hideHUD: DispatchWorkItem?
     var watchedDevice = AudioObjectID(0)
+    var dragCount = 0  // drag pasteboard count at mouse-down: a change means files are being dragged
+    var dragWindow: (AXUIElement, CGPoint)?  // window under a mouse drag and where it started
+
+    // The island's area at the top center of the screen.
+    func rect(_ s: CGSize) -> NSRect {
+        let f = screen.frame
+        return NSRect(x: f.midX - s.width / 2, y: f.maxY - s.height, width: s.width, height: s.height)
+    }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         // Prefer the built-in display with a notch; fall back to the main screen.
-        let screen = NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.main!
+        screen = NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.main!
         let f = screen.frame
-        var notch = CGSize(width: 200, height: max(screen.safeAreaInsets.top, NSStatusBar.system.thickness))
-        if let l = screen.auxiliaryTopLeftArea, let r = screen.auxiliaryTopRightArea {
-            notch.width = r.minX - l.maxX
-        }
+        notch.height = max(screen.safeAreaInsets.top, NSStatusBar.system.thickness)
+        if let l = screen.auxiliaryTopLeftArea, let r = screen.auxiliaryTopRightArea { notch.width = r.minX - l.maxX }
 
-        let size = NSSize(width: 480, height: 200)
-        panel = NSPanel(contentRect: NSRect(x: f.midX - size.width / 2, y: f.maxY - size.height, width: size.width, height: size.height),
-                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel = KeyPanel(contentRect: rect(CGSize(width: 640, height: 260)),
+                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .statusBar + 1  // above the menu bar
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = false
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         panel.ignoresMouseEvents = true
-        panel.contentView = NSHostingView(rootView: IslandView(m: model, notch: notch))
+        panel.contentView = NSHostingView(rootView: IslandView(m: model))
         panel.orderFrontRegardless()
-
-        let collapsedRect = NSRect(x: f.midX - notch.width / 2, y: f.maxY - notch.height, width: notch.width, height: notch.height)
-        let expandedRect = NSRect(x: f.midX - 220, y: f.maxY - 175, width: 440, height: 175)
-        let grownRect = NSRect(x: f.midX - notch.width * 0.6, y: f.maxY - notch.height * 1.2, width: notch.width * 1.2, height: notch.height * 1.2)
 
         // Lock screen card, centered between the clock and the user picture. Its space is always shown,
         // so the window stays transparent and click-through unless the screen is locked.
@@ -419,32 +965,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         model.refresh()
+        model.loadDevices()
         // Poll the mouse instead of tracking areas so the panel can stay click-through while collapsed.
-        Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            self.lockPanel.ignoresMouseEvents = !(self.model.locked && self.model.track != nil)
-            let zone = !self.model.expanded ? collapsedRect : self.model.track != nil ? expandedRect : grownRect
-            let want = zone.insetBy(dx: -4, dy: -4).contains(NSEvent.mouseLocation)
-            if want != self.model.expanded {
-                self.model.expanded = want
-                self.panel.ignoresMouseEvents = !want
-                if want { self.model.refresh() }
-            }
-        }
+        Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.hover() }
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.model.tick() }
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.model.refresh()
+            self?.model.loadDevices()
             if tap == nil { self?.installTap() }  // picks up Accessibility access once granted
         }
 
         NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] e in self?.swipe(e); return e }
-        Brightness.onChange = { [weak self] v in self?.showHUD("sun.max.fill", v, "Brightness") }
+        NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] e in self?.windowDrag(e) }
+        Brightness.onChange = { [weak self] v in self?.model.showHUD("sun.max.fill", v, "Brightness") }
         watchVolume()
         AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
         installTap()
     }
 
+    func hover() {
+        lockPanel.ignoresMouseEvents = !(model.locked && model.track != nil)
+        guard model.snap == nil else { return }
+        let mouse = NSEvent.mouseLocation
+        // Files dragged up to the notch open the shelf so they can be dropped.
+        if NSEvent.pressedMouseButtons & 1 == 1, NSPasteboard(name: .drag).changeCount != dragCount, model.page == nil,
+           rect(CGSize(width: notch.width + 80, height: notch.height + 30)).contains(mouse) {
+            model.expanded = true
+            model.page = .shelf
+            panel.ignoresMouseEvents = false
+            return
+        }
+        let want = rect(model.size).insetBy(dx: -4, dy: -4).contains(mouse)
+        guard want != model.expanded else { return }
+        model.expanded = want
+        model.page = want && model.track != nil ? .media : nil
+        panel.ignoresMouseEvents = !want
+        if want { model.refresh() }
+        else if panel.isKeyWindow { NSWorkspace.shared.frontmostApplication?.activate() }  // give typing back
+    }
+
+    // Window snap: drag any window to the top of the screen, let go over a layout.
+    func windowDrag(_ e: NSEvent) {
+        switch e.type {
+        case .leftMouseDown:
+            dragWindow = nil
+            dragCount = NSPasteboard(name: .drag).changeCount
+        case .leftMouseDragged:
+            guard let w = dragWindow ?? axWindow().map({ ($0, axPosition($0)) }) else { return }
+            dragWindow = w
+            let mouse = NSEvent.mouseLocation
+            guard axPosition(w.0) != w.1, mouse.y > screen.frame.maxY - notch.height * 2 else { model.snap = nil; return }
+            let r = rect(CGSize(width: 600, height: 230)).insetBy(dx: 20, dy: 0)
+            let i = Int(floor((mouse.x - r.minX) / (r.width / CGFloat(snapTiles.count))))
+            model.expanded = false
+            model.page = nil
+            model.snap = snapTiles.indices.contains(i) ? i : -1
+        case .leftMouseUp:
+            if let i = model.snap, i >= 0, let w = dragWindow?.0 {
+                let to = snapFrame(snapTiles[i].r, visible: screen.visibleFrame, mainHeight: NSScreen.screens[0].frame.height)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { axSetFrame(w, to) }  // after macOS finishes its own drop
+            }
+            model.snap = nil
+            dragWindow = nil
+        default: break
+        }
+    }
+
     func swipe(_ e: NSEvent) {
-        guard model.expanded, !model.locked else { return }
+        guard model.page == .media, !model.locked else { return }
         if e.phase == .began { swipeX = 0 }
         swipeX += e.isDirectionInvertedFromDevice ? e.scrollingDeltaX : -e.scrollingDeltaX
         if e.phase == .ended, let cmd = swipeCommand(swipeX) { model.skip(cmd) }
@@ -473,16 +1061,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var a = Volume.addr(sel)
             AudioObjectAddPropertyListenerBlock(d, &a, .main) { [weak self] _, _ in
                 let muted = Volume.muted, v = muted ? 0 : Volume.level
-                self?.showHUD(v == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill", v, muted ? "Muted, volume" : "Volume")
+                self?.model.showHUD(v == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill", v, muted ? "Muted, volume" : "Volume")
             }
         }
-    }
-
-    func showHUD(_ icon: String, _ level: Float, _ label: String) {
-        model.hud = (icon, level, label)
-        hideHUD?.cancel()
-        hideHUD = DispatchWorkItem { [weak self] in self?.model.hud = nil }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: hideHUD!)
     }
 }
 
@@ -498,6 +1079,20 @@ if CommandLine.arguments.contains("--selftest") {
     let t: Track = ("Music", "", "", true, 10, 200, Date(timeIntervalSince1970: 0))
     precondition(elapsed(t, Date(timeIntervalSince1970: 5)) == 15 && elapsed(t, Date(timeIntervalSince1970: 999)) == 200)
     precondition(clock(75) == "1:15" && clock(0) == "0:00")
+    // Screen 1000x900 with a 100 pt menu bar: the usable area starts 100 pt from the top.
+    precondition(snapFrame(snapTiles[0].r, visible: CGRect(x: 0, y: 0, width: 1000, height: 800), mainHeight: 900) == CGRect(x: 0, y: 100, width: 500, height: 800))
+    precondition(snapFrame(snapTiles[9].r, visible: CGRect(x: 0, y: 0, width: 1000, height: 800), mainHeight: 900) == CGRect(x: 500, y: 500, width: 500, height: 400))
+    let bt = #"{"SPBluetoothDataType":[{"device_connected":[{"AirPods":{"device_batteryLevelLeft":"80%","device_batteryLevelRight":"60%"}},{"Mouse":{}}]}]}"#
+    let devs = bluetoothDevices(Data(bt.utf8))
+    precondition(devs.count == 2 && devs[0] == ("AirPods", 60) && devs[1].battery == nil)
+    precondition(bluetoothDevices(Data("junk".utf8)).isEmpty)
+    precondition(weatherIcon(0) == "sun.max.fill" && weatherIcon(61) == "cloud.rain.fill" && weatherIcon(96) == "cloud.bolt.rain.fill")
+    let noon = Calendar.current.startOfDay(for: Date()) + 43200
+    precondition(abs(dayProgress(noon) - 0.5) < 0.05)  // DST days are 23 or 25 hours
+    var p = Pomodoro(end: Date(timeIntervalSince1970: 100))
+    precondition(p.remaining(Date(timeIntervalSince1970: 40)) == 60 && p.remaining(Date(timeIntervalSince1970: 200)) == 0)
+    p.end = nil
+    precondition(p.remaining(Date()) == 25 * 60)
     print("selftest ok")
     exit(0)
 }

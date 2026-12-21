@@ -14,10 +14,14 @@ cat > Nook.app/Contents/Info.plist <<PL
 <key>CFBundleExecutable</key><string>Nook</string>
 <key>CFBundleIconFile</key><string>Nook</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1</string>
+<key>CFBundleShortVersionString</key><string>2.0</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSUIElement</key><true/>
 <key>NSAppleEventsUsageDescription</key><string>Nook shows and controls what Music or Spotify is playing.</string>
+<key>NSCalendarsFullAccessUsageDescription</key><string>Nook shows your upcoming events in the notch.</string>
+<key>NSRemindersFullAccessUsageDescription</key><string>Nook shows, adds and completes your to-dos from Reminders.</string>
+<key>NSLocationUsageDescription</key><string>Nook shows the weather where you are.</string>
+<key>NSLocationWhenInUseUsageDescription</key><string>Nook shows the weather where you are.</string>
 </dict></plist>
 PL
 Nook.app/Contents/MacOS/Nook --selftest

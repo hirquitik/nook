@@ -17,6 +17,21 @@ One Swift file, no dependencies.
 - **Out of the way.** With nothing playing, hovering only grows the notch a little.
 - Works with **Apple Music** and **Spotify**.
 
+New in v2, as pages you switch with the icons on each side of the camera:
+
+- **Calendar and to-dos.** Your next events, plus Reminders you can add, tick off or delete,
+  and a bar showing how much of today has passed.
+- **Weather.** Current temperature, today's high and low, and the next 6 hours
+  ([Open-Meteo](https://open-meteo.com), no account needed).
+- **Focus timer.** 25 minutes of focus, 5 minutes of break, with a sound and a pop-up when each ends.
+- **Notes.** A scratchpad that is kept between launches.
+- **Shelf.** Drag files onto the notch to keep them there. Drag them back out when you need them,
+  AirDrop them, or zip them.
+- **Bluetooth.** Battery levels of connected devices, with a pop-up when one connects or runs low.
+- **System.** Live CPU, memory and disk use.
+- **Window snap.** Drag any window to the top of the screen and let go over a layout:
+  halves, thirds, quarters or full screen.
+
 ## Requirements
 
 - A Mac with Apple silicon (M1 or later). It is made for MacBooks with a notch; on other Macs
@@ -38,8 +53,10 @@ To start Nook at login: **System Settings → General → Login Items → +** an
 
 | Permission | Why | Without it |
 |---|---|---|
-| Accessibility | To catch the volume and brightness keys and hide the macOS pop-ups | Both pop-ups show (macOS's and Nook's) |
+| Accessibility | To catch the volume and brightness keys and hide the macOS pop-ups, and to move windows for window snap | Both pop-ups show (macOS's and Nook's) |
 | Automation (Music, Spotify) | To read the song and send play / pause / skip | The player stays empty |
+| Calendars, Reminders | To show events and to-dos | The Calendar page stays empty |
+| Location | To get the weather for where you are (sent to Open-Meteo) | No weather |
 
 Only macOS's brightness or volume pop-up shows? Nook lost its Accessibility access. This happens
 after you install a new version, because the app isn't signed with a paid Apple developer account.
@@ -49,7 +66,8 @@ Nook never launches Music or Spotify by itself; it only talks to them while they
 
 ## Use
 
-- **Open the player:** move the pointer onto the notch.
+- **Open the player:** move the pointer onto the notch. With nothing playing, click the grown notch.
+- **Switch pages:** click the icons on each side of the camera.
 - **Skip:** click the buttons, or swipe with two fingers on the open player.
 - **Jump in a song:** click or drag the progress bar.
 - **Quit:** right-click the notch area and choose **Quit Nook**.
@@ -78,6 +96,11 @@ Turn Nook back on under **Privacy & Security → Accessibility** after each buil
 | Volume | CoreAudio |
 | Volume / brightness keys | A keyboard event tap (needs Accessibility) |
 | Brightness | `DisplayServices` (private framework) |
+| Calendar and to-dos | EventKit |
+| Weather | CoreLocation and the Open-Meteo API |
+| Bluetooth | `system_profiler SPBluetoothDataType` every 5 seconds |
+| System | `host_statistics` (CPU, memory) and the volume's free space |
+| Window snap | A mouse monitor and the Accessibility API to move the window |
 | Lock screen | A window moved into a SkyLight space above the lock screen (private framework) |
 
 **Private APIs:** brightness and the lock screen player use private macOS frameworks. A macOS
