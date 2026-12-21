@@ -41,6 +41,10 @@ To start Nook at login: **System Settings → General → Login Items → +** an
 | Accessibility | To catch the volume and brightness keys and hide the macOS pop-ups | Both pop-ups show (macOS's and Nook's) |
 | Automation (Music, Spotify) | To read the song and send play / pause / skip | The player stays empty |
 
+Only macOS's brightness or volume pop-up shows? Nook lost its Accessibility access. This happens
+after you install a new version, because the app isn't signed with a paid Apple developer account.
+Open **Privacy & Security → Accessibility**, remove the old Nook entry with **−**, then turn Nook on again.
+
 Nook never launches Music or Spotify by itself; it only talks to them while they run.
 
 ## Use
