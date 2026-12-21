@@ -998,16 +998,14 @@ struct IslandView: View {
             sides {
                 PlayerView(m: m).art(20, 5)
             } right: {
-                TimelineView(.periodic(from: .now, by: 0.15)) { c in
+                // Bars step 3 times a second with no animation: animated bars or symbols redraw 60-120 times a second (~12% CPU).
+                TimelineView(.periodic(from: .now, by: 0.33)) { c in
                     let x = c.date.timeIntervalSinceReferenceDate
                     HStack(spacing: 2) {
-                        ForEach(0..<4, id: \.self) { i in
-                            Capsule().frame(width: 2.5, height: 4 + 9 * abs(sin(x * (2.1 + Double(i) * 0.7) + Double(i))))
-                        }
+                        ForEach(0..<4, id: \.self) { i in Capsule().frame(width: 2.5, height: 4 + 9 * abs(sin(x * (2.1 + Double(i) * 0.7) + Double(i)))) }
                     }
-                    .animation(.easeInOut(duration: 0.15), value: x)
+                    .frame(height: 14)
                 }
-                .frame(height: 14)
             }
             .accessibilityElement().accessibilityLabel("Playing \(m.track?.title ?? "")")
         case .none:
@@ -1270,11 +1268,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.hover() }
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.model.tick() }
         Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.model.loadCalendar() }
-        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.readBanner() }
+        Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in self?.model.loadDevices() }  // runs a process: not too often
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.readBanner() }
         model.loadCalendar()
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.model.refresh()
-            self?.model.loadDevices()
             if tap == nil { self?.installTap() }  // picks up Accessibility access once granted
         }
 
@@ -1287,7 +1285,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func hover() {
-        lockPanel.ignoresMouseEvents = !(model.locked && model.track != nil)
+        let lockClicks = model.locked && model.track != nil
+        if lockPanel.ignoresMouseEvents == lockClicks { lockPanel.ignoresMouseEvents = !lockClicks }  // set only on change: each set redraws
         guard model.snap == nil else { return }
         let mouse = NSEvent.mouseLocation
         let pressed = NSEvent.pressedMouseButtons & 1 == 1
