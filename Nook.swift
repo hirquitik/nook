@@ -4,7 +4,6 @@ import SwiftUI
 import CoreAudio
 import AudioToolbox
 import EventKit
-import CoreLocation
 import UniformTypeIdentifiers
 
 // position and duration in seconds; at is when position was read, so the bar can move between reads.
@@ -48,17 +47,6 @@ struct Forecast: Decodable {
     let current: Now, hourly: Hours, daily: Days
 }
 
-final class Locator: NSObject, CLLocationManagerDelegate {
-    let manager = CLLocationManager()
-    var got: ((CLLocation) -> Void)?
-    override init() { super.init(); manager.delegate = self }
-    func locationManagerDidChangeAuthorization(_ m: CLLocationManager) {
-        if m.authorizationStatus == .authorizedAlways { m.requestLocation() }
-    }
-    func locationManager(_ m: CLLocationManager, didUpdateLocations l: [CLLocation]) { if let l = l.last { got?(l) } }
-    func locationManager(_ m: CLLocationManager, didFailWithError e: Error) {}
-}
-
 final class Model: ObservableObject {
     @Published var expanded = false
     @Published var locked = false
@@ -90,7 +78,6 @@ final class Model: ObservableObject {
     private var ticks: [UInt32] = [0, 0, 0, 0]
     private var weatherAt = Date.distantPast
     let store = EKEventStore()
-    let locator = Locator()
 
     init() {
         NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: store, queue: .main) { [weak self] _ in
@@ -170,14 +157,14 @@ final class Model: ObservableObject {
     func loadCalendar() {
         store.requestFullAccessToEvents { ok, _ in
             guard ok else { return }
-            let now = Date()
-            let ev = self.store.events(matching: self.store.predicateForEvents(withStart: now, end: now + 2 * 86400, calendars: nil))
+            let today = Calendar.current.startOfDay(for: Date())
+            let ev = self.store.events(matching: self.store.predicateForEvents(withStart: today - 3 * 86400, end: today + 4 * 86400, calendars: nil))
             DispatchQueue.main.async { self.events = ev.sorted { $0.startDate < $1.startDate }; self.announceEvents() }
         }
         store.requestFullAccessToReminders { ok, _ in
             guard ok else { return }
             self.store.fetchReminders(matching: self.store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: nil)) { r in
-                DispatchQueue.main.async { self.reminders = Array((r ?? []).prefix(4)) }
+                DispatchQueue.main.async { self.reminders = r ?? [] }
             }
         }
     }
@@ -213,21 +200,43 @@ final class Model: ObservableObject {
 
     // MARK: Weather (Open-Meteo, no key)
 
-    func loadWeather() {
-        guard Date().timeIntervalSince(weatherAt) > 1800 else { return }
-        locator.got = { [weak self] in self?.fetchWeather($0) }
-        if locator.manager.authorizationStatus == .notDetermined { locator.manager.requestWhenInUseAuthorization() }
-        else { locator.manager.requestLocation() }
+    // Place from the city typed on the Weather page, else from the IP address (like Apple apps
+    // without Location access), else Istanbul.
+    func loadWeather(force: Bool = false) {
+        guard force || Date().timeIntervalSince(weatherAt) > 1800 else { return }
+        let city = UserDefaults.standard.string(forKey: "city") ?? ""
+        if !city.isEmpty {
+            var c = URLComponents(string: "https://geocoding-api.open-meteo.com/v1/search")!
+            c.queryItems = [.init(name: "name", value: city), .init(name: "count", value: "1")]
+            getJSON(c.url!) { j in
+                let r = (j?["results"] as? [[String: Any]])?.first
+                if let lat = r?["latitude"] as? Double, let lon = r?["longitude"] as? Double { self.fetchWeather(lat, lon, r?["name"] as? String ?? city) }
+                else { self.city = "\(city) not found" }
+            }
+        } else {
+            getJSON(URL(string: "https://ipinfo.io/json")!) { j in
+                let ll = (j?["loc"] as? String)?.split(separator: ",").compactMap { Double($0) } ?? []
+                if ll.count == 2 { self.fetchWeather(ll[0], ll[1], j?["city"] as? String ?? "") }
+                else { self.fetchWeather(41.01, 28.98, "Istanbul") }
+            }
+        }
     }
 
-    func fetchWeather(_ loc: CLLocation) {
-        let c = loc.coordinate, unit = Locale.current.measurementSystem == .us ? "&temperature_unit=fahrenheit" : ""
-        let url = URL(string: "https://api.open-meteo.com/v1/forecast?latitude=\(c.latitude)&longitude=\(c.longitude)&current=temperature_2m,weather_code&hourly=temperature_2m,weather_code&forecast_hours=6&daily=temperature_2m_max,temperature_2m_min&forecast_days=1&timezone=auto\(unit)")!
+    // done runs on main.
+    func getJSON(_ url: URL, _ done: @escaping ([String: Any]?) -> Void) {
+        URLSession.shared.dataTask(with: url) { d, _, _ in
+            let j = d.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+            DispatchQueue.main.async { done(j) }
+        }.resume()
+    }
+
+    func fetchWeather(_ lat: Double, _ lon: Double, _ name: String) {
+        let unit = Locale.current.measurementSystem == .us ? "&temperature_unit=fahrenheit" : ""
+        let url = URL(string: "https://api.open-meteo.com/v1/forecast?latitude=\(lat)&longitude=\(lon)&current=temperature_2m,weather_code&hourly=temperature_2m,weather_code&forecast_hours=6&daily=temperature_2m_max,temperature_2m_min&forecast_days=1&timezone=auto\(unit)")!
         URLSession.shared.dataTask(with: url) { d, _, _ in
             let f = d.flatMap { try? JSONDecoder().decode(Forecast.self, from: $0) }
-            DispatchQueue.main.async { if let f { self.forecast = f; self.weatherAt = Date() } }
+            DispatchQueue.main.async { if let f { self.forecast = f; self.city = name; self.weatherAt = Date() } }
         }.resume()
-        CLGeocoder().reverseGeocodeLocation(loc) { p, _ in DispatchQueue.main.async { self.city = p?.first?.locality ?? "" } }
     }
 
     // MARK: Pomodoro
@@ -553,10 +562,19 @@ enum Banners {
         return own + (attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? []).flatMap { texts($0, depth + 1) }
     }
 
-    static func current() -> (app: String, title: String, body: String)? {
+    // Reads the banner on screen and closes it, so it only shows in the notch.
+    static func take() -> (app: String, title: String, body: String)? {
         guard let nc = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.notificationcenterui").first else { return nil }
         for w in attr(AXUIElementCreateApplication(nc.processIdentifier), kAXWindowsAttribute) as? [AXUIElement] ?? [] {
-            if let b = find(w, 0) { return banner(attr(b, kAXDescriptionAttribute) as? String ?? "", texts(b)) }
+            guard let b = find(w, 0) else { continue }
+            let found = banner(attr(b, kAXDescriptionAttribute) as? String ?? "", texts(b))
+            var names: CFArray?
+            AXUIElementCopyActionNames(b, &names)
+            // Banners name their actions like "Name:Close\nTarget:…"; closing also clears it from Notification Center.
+            if let close = (names as? [String])?.first(where: { $0.contains("Close") || $0 == "AXCancel" }) {
+                AXUIElementPerformAction(b, close as CFString)
+            }
+            return found
         }
         return nil
     }
@@ -630,6 +648,9 @@ struct IslandView: View {
     @AppStorage("notes") var notes = ""
     @State var newTodo = ""
     @State var dropTarget: String? = nil
+    @State var day = Calendar.current.startOfDay(for: Date())  // chosen day on the calendar page
+    @State var showTodos = false
+    @State var cityInput = ""
 
     var body: some View {
         let open = m.page != nil || m.snap != nil
@@ -706,58 +727,112 @@ struct IslandView: View {
 
     func empty(_ s: String) -> some View { Text(s).foregroundStyle(.gray).frame(maxWidth: .infinity, maxHeight: .infinity) }
 
+    // Header, then either the week with the chosen day's events, or the to-do list.
     var calendar: some View {
-        VStack(spacing: 10) {
-            HStack(alignment: .top, spacing: 20) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Upcoming").font(.caption).foregroundStyle(.gray)
-                    if m.events.isEmpty { Text("No events in the next 2 days").font(.callout).foregroundStyle(.gray) }
-                    ForEach(m.events, id: \.eventIdentifier) { e in
-                        HStack {
-                            Capsule().fill(Color(cgColor: e.calendar.cgColor)).frame(width: 3, height: 26)
-                            VStack(alignment: .leading, spacing: 0) {
-                                Text(e.title ?? "").font(.callout).lineLimit(1)
-                                Text(e.isAllDay ? "All day" : e.startDate.formatted(.dateTime.weekday().hour().minute()))
-                                    .font(.caption).foregroundStyle(.gray)
-                            }
-                        }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Text(showTodos ? "To do" : "Calendar").font(.headline)
+                if !showTodos {
+                    Text(day.formatted(.dateTime.month(.wide).year())).font(.callout).foregroundStyle(.gray)
+                    Button("Today") { day = Calendar.current.startOfDay(for: Date()) }
+                        .buttonStyle(.plain).font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(.white.opacity(0.15), in: Capsule())
+                }
+                Spacer()
+                ForEach([(false, "calendar", "Calendar"), (true, "checklist", "To do")], id: \.0) { todo, icon, name in
+                    Button { showTodos = todo } label: {
+                        Image(systemName: icon).foregroundStyle(showTodos == todo ? .blue : .gray)
                     }
+                    .buttonStyle(.plain).accessibilityLabel(name)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("To do").font(.caption).foregroundStyle(.gray)
-                    ForEach(m.reminders, id: \.calendarItemIdentifier) { r in
-                        HStack {
-                            Button { m.complete(r) } label: { Image(systemName: "circle") }
-                                .buttonStyle(.plain).accessibilityLabel("Complete \(r.title ?? "")")
-                            Text(r.title ?? "").font(.callout).lineLimit(1)
-                        }
-                        .contextMenu { Button("Delete") { m.deleteReminder(r) } }
-                    }
-                    TextField("Add a to-do", text: $newTodo).textFieldStyle(.plain).font(.callout)
-                        .onSubmit { m.addReminder(newTodo); newTodo = "" }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Spacer(minLength: 0)
-            TimelineView(.periodic(from: .now, by: 60)) { c in
-                let p = dayProgress(c.date)
-                HStack {
-                    Text("Today")
-                    ProgressView(value: p).tint(.white)
-                    Text("\(Int(p * 100))%").monospacedDigit()
-                }
-                .font(.caption).foregroundStyle(.white.opacity(0.7))
-                .accessibilityElement().accessibilityLabel("\(Int(p * 100)) percent of today has passed")
-            }
+            if showTodos { todos } else { week }
         }
+    }
+
+    var week: some View {
+        let cal = Calendar.current, today = cal.startOfDay(for: Date())
+        let days = (-3...3).compactMap { cal.date(byAdding: .day, value: $0, to: today) }
+        let dayEvents = m.events.filter { cal.isDate($0.startDate, inSameDayAs: day) || ($0.startDate < day && $0.endDate > day) }
+        return HStack(alignment: .top, spacing: 16) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(day.formatted(.dateTime.month(.abbreviated))).font(.system(size: 30, weight: .bold))
+                Text(day.formatted(.dateTime.year())).font(.callout).foregroundStyle(.gray)
+            }
+            .padding(.top, 10)
+            HStack(spacing: 4) {
+                ForEach(days, id: \.self) { d in
+                    let picked = cal.isDate(d, inSameDayAs: day), isToday = d == today
+                    Button { day = d } label: {
+                        VStack(spacing: 4) {
+                            Text(d.formatted(.dateTime.weekday(.abbreviated)).uppercased()).font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(isToday ? .blue : .gray)
+                            Text(d.formatted(.dateTime.day())).font(.system(size: picked ? 26 : 20, weight: picked ? .bold : .regular))
+                                .foregroundStyle(picked ? .blue : .white)
+                            Circle().fill(m.events.contains { cal.isDate($0.startDate, inSameDayAs: d) } ? (picked ? .blue : .gray) : .clear)
+                                .frame(width: 4, height: 4)
+                        }
+                        .frame(width: 32).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(d.formatted(date: .complete, time: .omitted))
+                }
+            }
+            .padding(.top, 8)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if dayEvents.isEmpty { Text("No events").font(.callout).foregroundStyle(.gray) }
+                    ForEach(dayEvents, id: \.eventIdentifier) { e in
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .trailing, spacing: 1) {
+                                Text(e.isAllDay ? "All day" : e.startDate.formatted(date: .omitted, time: .shortened)).foregroundStyle(.blue)
+                                if !e.isAllDay { Text(e.endDate.formatted(date: .omitted, time: .shortened)).foregroundStyle(.gray) }
+                            }
+                            .font(.caption.monospacedDigit()).frame(width: 52, alignment: .trailing)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(e.title ?? "").font(.callout.weight(.semibold)).lineLimit(1)
+                                if let loc = e.location, !loc.isEmpty {
+                                    Label(loc, systemImage: "mappin").font(.caption).foregroundStyle(.gray).lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                            Circle().fill(Color(cgColor: e.calendar.cgColor)).frame(width: 6, height: 6).padding(.top, 5)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+            }
+            .scrollIndicators(.never)
+        }
+    }
+
+    var todos: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(m.reminders, id: \.calendarItemIdentifier) { r in
+                    HStack {
+                        Button { m.complete(r) } label: { Image(systemName: "circle") }
+                            .buttonStyle(.plain).accessibilityLabel("Complete \(r.title ?? "")")
+                        Text(r.title ?? "").font(.callout).lineLimit(1)
+                    }
+                    .contextMenu { Button("Delete") { m.deleteReminder(r) } }
+                }
+                TextField("Add a to-do", text: $newTodo).textFieldStyle(.plain).font(.callout)
+                    .onSubmit { m.addReminder(newTodo); newTodo = "" }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollIndicators(.never)
     }
 
     @ViewBuilder var weather: some View {
         if let f = m.forecast {
             HStack(spacing: 24) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(m.city).font(.headline)
+                    // Type a city and press Return; leave it empty to follow the IP address.
+                    TextField(m.city.isEmpty ? "City" : m.city, text: $cityInput).textFieldStyle(.plain).font(.headline)
+                        .onSubmit { UserDefaults.standard.set(cityInput, forKey: "city"); cityInput = ""; m.loadWeather(force: true) }
+                        .accessibilityLabel("City, \(m.city)")
                     HStack {
                         Image(systemName: weatherIcon(f.current.weather_code)).symbolRenderingMode(.multicolor).font(.largeTitle)
                         Text("\(Int(f.current.temperature_2m.rounded()))°").font(.system(size: 44, weight: .light))
@@ -775,8 +850,6 @@ struct IslandView: View {
                     .accessibilityElement(children: .combine)
                 }
             }
-        } else if m.locator.manager.authorizationStatus == .denied {
-            empty("Turn on Location for Nook in System Settings → Privacy & Security")
         } else {
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -1204,7 +1277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.hover() }
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.model.tick() }
         Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.model.loadCalendar() }
-        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.readBanner() }
+        Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.readBanner() }  // fast, so the banner barely shows
         model.loadCalendar()
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.model.refresh()
@@ -1255,13 +1328,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     var lastBanner = ""
+    var readingBanner = false
 
     // Mirror a new notification banner in the notch, with the sending app's icon.
     func readBanner() {
-        guard tap != nil else { return }  // needs Accessibility, like the event tap
+        guard tap != nil, !readingBanner else { return }  // needs Accessibility, like the event tap; one read at a time
+        readingBanner = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let b = Banners.current()
+            let b = Banners.take()
             DispatchQueue.main.async {
+                self?.readingBanner = false
                 guard let self, let b else { self?.lastBanner = ""; return }
                 let key = "\(b.app)|\(b.title)|\(b.body)"
                 guard key != self.lastBanner else { return }

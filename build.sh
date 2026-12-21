@@ -20,8 +20,6 @@ cat > Nook.app/Contents/Info.plist <<PL
 <key>NSAppleEventsUsageDescription</key><string>Nook shows and controls what Music or Spotify is playing.</string>
 <key>NSCalendarsFullAccessUsageDescription</key><string>Nook shows your upcoming events in the notch.</string>
 <key>NSRemindersFullAccessUsageDescription</key><string>Nook shows, adds and completes your to-dos from Reminders.</string>
-<key>NSLocationUsageDescription</key><string>Nook shows the weather where you are.</string>
-<key>NSLocationWhenInUseUsageDescription</key><string>Nook shows the weather where you are.</string>
 </dict></plist>
 PL
 Nook.app/Contents/MacOS/Nook --selftest
