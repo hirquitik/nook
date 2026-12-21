@@ -10,6 +10,9 @@ import UniformTypeIdentifiers
 // position and duration in seconds; at is when position was read, so the bar can move between reads.
 typealias Track = (app: String, title: String, artist: String, playing: Bool, position: Double, duration: Double, at: Date)
 typealias Device = (name: String, battery: Int?)
+typealias Lyric = (time: Double, text: String)
+// A short message in the closed notch; page is what hovering it opens.
+typealias Notice = (icon: String, image: NSImage?, title: String, detail: String, page: Page?)
 let playerQueue = DispatchQueue(label: "nook.player")  // AppleScript can block for seconds: never on main
 var notch = CGSize(width: 200, height: 32)  // real size is set at launch
 
@@ -76,6 +79,11 @@ final class Model: ObservableObject {
     @Published var devices: [Device] = []
     @Published var stats = (cpu: 0.0, ram: 0.0, disk: 0.0)
     @Published var pomodoro = Pomodoro()
+    @Published var notice: Notice? = nil
+    @Published var lyrics: [Lyric] = []
+    @Published var dropping = false  // files are being dragged over the notch
+    private var announced = Set<String>()  // events already shown as starting soon
+    private var hideNotice: DispatchWorkItem?
     private var key = ""
     private var hideHUD: DispatchWorkItem?
     private var devicesLoaded = false
@@ -99,6 +107,13 @@ final class Model: ObservableObject {
         }
     }
 
+    func showNotice(_ icon: String, _ title: String, _ detail: String, image: NSImage? = nil, page: Page? = nil, seconds: Double = 5) {
+        withAnimation { notice = (icon, image, title, detail, page) }
+        hideNotice?.cancel()
+        hideNotice = DispatchWorkItem { [weak self] in withAnimation { self?.notice = nil } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: hideNotice!)
+    }
+
     func showHUD(_ icon: String, _ level: Float, _ label: String) {
         hud = (icon, level, label)
         hideHUD?.cancel()
@@ -118,7 +133,23 @@ final class Model: ObservableObject {
         key = k
         withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) { track = t; art = nil }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.skipEdge = .trailing }  // songs that end on their own slide in from the right
-        if let t { Player.artwork(t.app) { [weak self] img in if self?.key == k { self?.art = img } } }
+        lyrics = []
+        guard let t else { return }
+        Player.artwork(t.app) { [weak self] img in if self?.key == k { self?.art = img } }
+        fetchLyrics(t, k)
+    }
+
+    // Synced lyrics from LRCLIB (free, no key). Songs it doesn't know simply show no lyrics.
+    func fetchLyrics(_ t: Track, _ k: String) {
+        var c = URLComponents(string: "https://lrclib.net/api/get")!
+        c.queryItems = [.init(name: "track_name", value: t.title), .init(name: "artist_name", value: t.artist)]
+        var req = URLRequest(url: c.url!)
+        req.setValue("Nook (https://github.com/hirquitik/nook)", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { d, _, _ in
+            let lrc = (d.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any])?["syncedLyrics"] as? String
+            let ls = parseLRC(lrc ?? "")
+            DispatchQueue.main.async { if self.key == k { self.lyrics = ls } }
+        }.resume()
     }
 
     func skip(_ cmd: String) {
@@ -141,13 +172,22 @@ final class Model: ObservableObject {
             guard ok else { return }
             let now = Date()
             let ev = self.store.events(matching: self.store.predicateForEvents(withStart: now, end: now + 2 * 86400, calendars: nil))
-            DispatchQueue.main.async { self.events = Array(ev.sorted { $0.startDate < $1.startDate }.prefix(3)) }
+            DispatchQueue.main.async { self.events = ev.sorted { $0.startDate < $1.startDate }; self.announceEvents() }
         }
         store.requestFullAccessToReminders { ok, _ in
             guard ok else { return }
             self.store.fetchReminders(matching: self.store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: nil)) { r in
                 DispatchQueue.main.async { self.reminders = Array((r ?? []).prefix(4)) }
             }
+        }
+    }
+
+    // Events starting in the next 10 minutes show once in the closed notch.
+    func announceEvents() {
+        let now = Date()
+        for e in events where !e.isAllDay && e.startDate > now && e.startDate <= now + 600 && !announced.contains(e.eventIdentifier) {
+            announced.insert(e.eventIdentifier)
+            showNotice("calendar", "Event", "\(e.title ?? "") · \(e.startDate.formatted(date: .omitted, time: .shortened))", page: .calendar, seconds: 10)
         }
     }
 
@@ -205,7 +245,7 @@ final class Model: ObservableObject {
         pomodoro.onBreak.toggle()
         pomodoro.left = pomodoro.length
         pomodoro.end = Date() + pomodoro.left
-        showHUD(pomodoro.onBreak ? "cup.and.saucer.fill" : "timer", 1, pomodoro.onBreak ? "Break time" : "Back to focus")
+        showNotice(pomodoro.onBreak ? "cup.and.saucer.fill" : "timer", pomodoro.onBreak ? "Break time" : "Back to focus", clock(pomodoro.left), page: .timer)
     }
 
     // MARK: Bluetooth
@@ -226,13 +266,48 @@ final class Model: ObservableObject {
         if devicesLoaded {
             for d in list {
                 let old = devices.first { $0.name == d.name }
-                let level = Float(d.battery ?? 100) / 100
-                if old == nil { showHUD("headphones", level, "\(d.name) connected") }
-                else if let b = d.battery, b <= 20, (old?.battery ?? 100) > 20 { showHUD("battery.25", level, "\(d.name) battery low") }
+                let level = d.battery.map { "\($0)%" } ?? "Connected"
+                if old == nil { showNotice("headphones", d.name, level, page: .bluetooth) }
+                else if let b = d.battery, b <= 20, (old?.battery ?? 100) > 20 { showNotice("battery.25", d.name, "Low · \(level)", page: .bluetooth) }
             }
         }
         devicesLoaded = true
         devices = list
+    }
+
+    // MARK: Drop actions
+
+    func drop(_ action: String, _ urls: [URL]) {
+        dropping = false
+        switch action {
+        case "Shelf":
+            shelf += urls.filter { !shelf.contains($0) }
+            page = .shelf
+        case "iCloud":
+            DispatchQueue.global(qos: .userInitiated).async {
+                let ok = urls.allSatisfy { (try? FileManager.default.copyItem(at: $0, to: iCloudDrive.appendingPathComponent($0.lastPathComponent))) != nil }
+                DispatchQueue.main.async { self.showNotice("icloud.and.arrow.up", "iCloud Drive", ok ? "Saved" : "Couldn't save (same name?)") }
+            }
+        case "AirDrop": NSSharingService(named: .sendViaAirDrop)?.perform(withItems: urls)
+        case "Open": urls.forEach { NSWorkspace.shared.open($0) }
+        case "Zip": zip(urls)
+        case "Trash": NSWorkspace.shared.recycle(urls) { done, _ in self.showNotice("trash", "Trash", "\(done.count) moved") }
+        default: break
+        }
+    }
+
+    // Each file becomes name.zip next to it.
+    func zip(_ urls: [URL]) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            for u in urls where u.pathExtension != "zip" {
+                let out = u.appendingPathExtension("zip"), p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                p.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", u.path, out.path]
+                guard (try? p.run()) != nil else { continue }
+                p.waitUntilExit()
+                if p.terminationStatus == 0 { DispatchQueue.main.async { self.showNotice("doc.zipper", "Zipped", out.lastPathComponent) } }
+            }
+        }
     }
 
     // MARK: System monitor
@@ -241,7 +316,7 @@ final class Model: ObservableObject {
         var cpu = host_cpu_load_info(), n = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.size / 4)
         _ = withUnsafeMutablePointer(to: &cpu) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(n)) { host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &n) } }
         let t = [cpu.cpu_ticks.0, cpu.cpu_ticks.1, cpu.cpu_ticks.2, cpu.cpu_ticks.3]  // user, system, idle, nice
-        let d = zip(t, ticks).map { Double($0 &- $1) }
+        let d = Swift.zip(t, ticks).map { Double($0 &- $1) }
         ticks = t
         var vm = vm_statistics64(), m = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / 4)
         _ = withUnsafeMutablePointer(to: &vm) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(m)) { host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &m) } }
@@ -255,10 +330,26 @@ final class Model: ObservableObject {
 
     // MARK: Layout
 
+    enum Live { case hud, notice, timer, media, none }
+
+    // What the closed notch shows on its sides, most urgent first.
+    var live: Live { hud != nil ? .hud : notice != nil ? .notice : pomodoro.end != nil ? .timer : track?.playing == true ? .media : .none }
+
+    // Page that hovering the notch opens.
+    var hoverPage: Page? {
+        switch live {
+        case .notice: notice?.page ?? (track != nil ? .media : nil)
+        case .timer: .timer
+        default: track != nil ? .media : nil
+        }
+    }
+
     var size: CGSize {
         if page != nil || snap != nil { return CGSize(width: 600, height: 230) }
+        if dropping { return CGSize(width: 600, height: notch.height + 120) }
         if expanded { return CGSize(width: notch.width * 1.2, height: notch.height * 1.2) }
-        return CGSize(width: hud != nil ? notch.width + 200 : notch.width, height: notch.height)
+        let wing: CGFloat = switch live { case .hud: 100; case .notice: 170; case .timer: 80; case .media: 50; case .none: 0 }
+        return CGSize(width: notch.width + 2 * wing, height: notch.height)
     }
 }
 
@@ -418,6 +509,66 @@ func bluetoothDevices(_ d: Data) -> [Device] {
     } }
 }
 
+// LRC lines look like "[01:23.45] words".
+func parseLRC(_ s: String) -> [Lyric] {
+    s.split(separator: "\n").compactMap { line in
+        guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else { return nil }
+        let stamp = line[line.index(after: line.startIndex)..<close].split(separator: ":")
+        guard stamp.count == 2, let m = Double(stamp[0]), let sec = Double(stamp[1]) else { return nil }
+        return (m * 60 + sec, line[line.index(after: close)...].trimmingCharacters(in: .whitespaces))
+    }
+    .sorted { $0.time < $1.time }
+}
+
+func lyricLine(_ ls: [Lyric], _ t: Double) -> String { ls.last { $0.time <= t }?.text ?? "" }
+
+let iCloudDrive = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs")
+
+// Tiles shown while files are dragged over the notch; iCloud only when iCloud Drive is on.
+let dropTiles: [(name: String, icon: String, detail: String)] = [
+    ("Shelf", "tray", "Keep here"), ("iCloud", "icloud.and.arrow.up", "Save to Drive"),
+    ("AirDrop", "square.and.arrow.up", "Send nearby"), ("Open", "macwindow", "Default app"),
+    ("Zip", "doc.zipper", "Compress"), ("Trash", "trash", "Move to Trash"),
+].filter { $0.name != "iCloud" || FileManager.default.fileExists(atPath: iCloudDrive.path) }
+
+// macOS has no API for other apps' notifications, so this reads the banner Notification Center
+// is showing through Accessibility.
+// shortcut: depends on how macOS lays out its banners; a macOS update can hide them from Nook.
+enum Banners {
+    static func attr(_ e: AXUIElement, _ a: String) -> CFTypeRef? {
+        var v: CFTypeRef?
+        return AXUIElementCopyAttributeValue(e, a as CFString, &v) == .success ? v : nil
+    }
+
+    static func find(_ e: AXUIElement, _ depth: Int) -> AXUIElement? {
+        if (attr(e, kAXSubroleAttribute) as? String)?.hasPrefix("AXNotificationCenter") == true { return e }
+        guard depth < 6 else { return nil }
+        for c in attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? [] { if let f = find(c, depth + 1) { return f } }
+        return nil
+    }
+
+    static func texts(_ e: AXUIElement, _ depth: Int = 0) -> [String] {
+        let own = (attr(e, kAXRoleAttribute) as? String) == kAXStaticTextRole ? [attr(e, kAXValueAttribute) as? String ?? ""] : []
+        guard depth < 6 else { return own }
+        return own + (attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? []).flatMap { texts($0, depth + 1) }
+    }
+
+    static func current() -> (app: String, title: String, body: String)? {
+        guard let nc = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.notificationcenterui").first else { return nil }
+        for w in attr(AXUIElementCreateApplication(nc.processIdentifier), kAXWindowsAttribute) as? [AXUIElement] ?? [] {
+            if let b = find(w, 0) { return banner(attr(b, kAXDescriptionAttribute) as? String ?? "", texts(b)) }
+        }
+        return nil
+    }
+}
+
+// The banner's description starts with the app name; its texts are title then body.
+func banner(_ desc: String, _ texts: [String]) -> (app: String, title: String, body: String)? {
+    let parts = desc.components(separatedBy: ", "), t = texts.filter { !$0.isEmpty }
+    let title = t.first ?? (parts.count > 1 ? parts[1] : ""), body = t.count > 1 ? t.dropFirst().joined(separator: " ") : parts.dropFirst(2).joined(separator: ", ")
+    return title.isEmpty && body.isEmpty ? nil : (parts[0], title, body)
+}
+
 // Window snap layouts: x, y from the top, width, height as parts of the usable screen.
 let snapTiles: [(name: String, r: CGRect)] = [
     ("Left half", CGRect(x: 0, y: 0, width: 0.5, height: 1)), ("Right half", CGRect(x: 0.5, y: 0, width: 0.5, height: 1)),
@@ -478,13 +629,16 @@ struct IslandView: View {
     @ObservedObject var m: Model
     @AppStorage("notes") var notes = ""
     @State var newTodo = ""
+    @State var dropTarget: String? = nil
 
     var body: some View {
         let open = m.page != nil || m.snap != nil
         VStack(spacing: 0) {
             ZStack(alignment: .top) {
-                UnevenRoundedRectangle(bottomLeadingRadius: open ? 28 : 10, bottomTrailingRadius: open ? 28 : 10).fill(.black)
-                if let s = m.snap {
+                UnevenRoundedRectangle(bottomLeadingRadius: open || m.dropping ? 28 : 10, bottomTrailingRadius: open || m.dropping ? 28 : 10).fill(.black)
+                if m.dropping {
+                    dropMenu.padding(.top, notch.height + 4).padding(.horizontal, 16).transition(.opacity)
+                } else if let s = m.snap {
                     snapView(s).padding(.top, notch.height + 10).padding(.horizontal, 20).transition(.opacity)
                 } else if let p = m.page {
                     VStack(spacing: 10) {
@@ -496,22 +650,13 @@ struct IslandView: View {
                     // Hover only grows the notch; a click opens the last page.
                     Color.clear.contentShape(Rectangle()).onTapGesture { m.page = m.lastPage }
                         .accessibilityAddTraits(.isButton).accessibilityLabel("Open Nook")
-                } else if let h = m.hud {
-                    hud(h).transition(.opacity)
+                } else {
+                    live.transition(.opacity)
                 }
             }
             .frame(width: m.size.width, height: m.size.height)
             .clipped()
             .animation(.spring(response: 0.35, dampingFraction: 0.8), value: m.size)
-            .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                for p in providers {
-                    _ = p.loadObject(ofClass: URL.self) { u, _ in
-                        if let u { DispatchQueue.main.async { if !m.shelf.contains(u) { m.shelf.append(u) } } }
-                    }
-                }
-                m.page = .shelf
-                return true
-            }
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity)
@@ -552,7 +697,8 @@ struct IslandView: View {
         case .notes:
             TextEditor(text: $notes).font(.body).scrollContentBackground(.hidden)
                 .padding(8).background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-        case .shelf: shelf
+        case .shelf:
+            shelf.onDrop(of: [.fileURL], isTargeted: nil) { ps in loadURLs(ps) { m.drop("Shelf", $0) }; return true }
         case .bluetooth: bluetooth
         case .system: system
         }
@@ -686,24 +832,10 @@ struct IslandView: View {
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     Button { NSSharingService(named: .sendViaAirDrop)?.perform(withItems: m.shelf) } label: { Label("AirDrop", systemImage: "airplayaudio") }
-                    Button { zip(m.shelf) } label: { Label("Zip", systemImage: "doc.zipper") }
+                    Button { m.zip(m.shelf) } label: { Label("Zip", systemImage: "doc.zipper") }
                     Button { m.shelf = [] } label: { Label("Clear", systemImage: "xmark.circle") }
                 }
                 .buttonStyle(.plain).font(.callout)
-            }
-        }
-    }
-
-    // Each file becomes name.zip next to it, then joins the shelf.
-    func zip(_ urls: [URL]) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            for u in urls where u.pathExtension != "zip" {
-                let out = u.appendingPathExtension("zip"), p = Process()
-                p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-                p.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", u.path, out.path]
-                guard (try? p.run()) != nil else { continue }
-                p.waitUntilExit()
-                if p.terminationStatus == 0 { DispatchQueue.main.async { if !m.shelf.contains(out) { m.shelf.append(out) } } }
             }
         }
     }
@@ -766,16 +898,105 @@ struct IslandView: View {
         }
     }
 
-    // Icon on the left of the notch, level bar on the right.
-    func hud(_ h: (icon: String, level: Float, label: String)) -> some View {
+    // The closed notch: something on each side of the camera, or nothing.
+    @ViewBuilder var live: some View {
+        switch m.live {
+        case .hud:
+            if let h = m.hud {
+                sides { Image(systemName: h.icon) } right: {
+                    ProgressView(value: Double(h.level)).progressViewStyle(.linear).tint(.white).frame(width: 64)
+                }
+                .accessibilityElement().accessibilityLabel("\(h.label) \(Int(h.level * 100)) percent")
+            }
+        case .notice:
+            if let n = m.notice {
+                sides {
+                    HStack(spacing: 6) {
+                        if let img = n.image { Image(nsImage: img).resizable().frame(width: 18, height: 18) }
+                        else { Image(systemName: n.icon) }
+                        Text(n.title).lineLimit(1)
+                    }
+                } right: { Text(n.detail).lineLimit(1).foregroundStyle(.white.opacity(0.8)) }
+                .font(.callout).accessibilityElement(children: .combine)
+            }
+        case .timer:
+            TimelineView(.periodic(from: .now, by: 1)) { c in
+                let t = m.pomodoro, left = t.remaining(c.date), color: Color = t.onBreak ? .green : .orange
+                sides {
+                    Circle().trim(from: 0, to: 1 - left / t.length).stroke(color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                        .rotationEffect(.degrees(-90)).background(Circle().stroke(color.opacity(0.25), lineWidth: 2.5)).frame(width: 15, height: 15)
+                } right: { Text(clock(left)).font(.callout.monospacedDigit()).foregroundStyle(color) }
+                .accessibilityElement().accessibilityLabel("\(t.onBreak ? "Break" : "Focus") timer, \(clock(left)) left")
+            }
+        case .media:
+            sides {
+                PlayerView(m: m).art(20, 5)
+            } right: {
+                TimelineView(.periodic(from: .now, by: 0.15)) { c in
+                    let x = c.date.timeIntervalSinceReferenceDate
+                    HStack(spacing: 2) {
+                        ForEach(0..<4, id: \.self) { i in
+                            Capsule().frame(width: 2.5, height: 4 + 9 * abs(sin(x * (2.1 + Double(i) * 0.7) + Double(i))))
+                        }
+                    }
+                    .animation(.easeInOut(duration: 0.15), value: x)
+                }
+                .frame(height: 14)
+            }
+            .accessibilityElement().accessibilityLabel("Playing \(m.track?.title ?? "")")
+        case .none:
+            EmptyView()
+        }
+    }
+
+    // Left content, the camera gap, right content; each side centered in its wing.
+    func sides(@ViewBuilder _ left: () -> some View, @ViewBuilder right: () -> some View) -> some View {
         HStack(spacing: 0) {
-            Image(systemName: h.icon).frame(width: 100)
+            left().frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 14)
             Color.clear.frame(width: notch.width)
-            ProgressView(value: Double(h.level)).progressViewStyle(.linear).tint(.white)
-                .frame(width: 70).padding(.trailing, 30)
+            right().frame(maxWidth: .infinity, alignment: .trailing).padding(.trailing, 14)
         }
         .frame(height: notch.height)
-        .accessibilityElement().accessibilityLabel("\(h.label) \(Int(h.level * 100)) percent")
+    }
+
+    // Drag files onto a tile to act on them.
+    var dropMenu: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Drop to act", systemImage: "hand.raised").font(.caption).foregroundStyle(.gray)
+            HStack(spacing: 0) {
+                ForEach(dropTiles, id: \.name) { tile in
+                    VStack(spacing: 4) {
+                        Image(systemName: tile.icon).font(.title2).frame(height: 30)
+                        Text(tile.name).font(.callout.bold())
+                        Text(tile.detail).font(.caption2).foregroundStyle(.gray).lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(.white.opacity(dropTarget == tile.name ? 0.18 : 0), in: RoundedRectangle(cornerRadius: 14))
+                    .scaleEffect(dropTarget == tile.name ? 1.05 : 1)
+                    .animation(.spring(response: 0.25), value: dropTarget)
+                    .onDrop(of: [.fileURL], isTargeted: Binding(get: { dropTarget == tile.name },
+                                                                set: { dropTarget = $0 ? tile.name : dropTarget == tile.name ? nil : dropTarget })) { ps in
+                        loadURLs(ps) { m.drop(tile.name, $0) }
+                        return true
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        }
+        .padding(.bottom, 12)
+    }
+
+    func loadURLs(_ ps: [NSItemProvider], _ done: @escaping ([URL]) -> Void) {
+        let g = DispatchGroup(), lock = NSLock()
+        var out: [URL] = []
+        for p in ps {
+            g.enter()
+            _ = p.loadObject(ofClass: URL.self) { u, _ in
+                if let u { lock.lock(); out.append(u); lock.unlock() }
+                g.leave()
+            }
+        }
+        g.notify(queue: .main) { done(out) }
     }
 }
 
@@ -790,6 +1011,7 @@ struct PlayerView: View {
             VStack(spacing: 22) {
                 art(240, 18).id(t.app + t.title + t.artist).transition(.push(from: m.skipEdge))
                     .shadow(color: .black.opacity(0.4), radius: 20)
+                if !m.lyrics.isEmpty { lyric(t, .title3.weight(.semibold)) }
                 controls(t, .system(size: 30), spacing: 48)
                 if t.duration > 0 { progress(t).frame(width: 320) }
             }
@@ -798,8 +1020,20 @@ struct PlayerView: View {
             VStack(spacing: 12) {
                 row
                 if let t = m.track, t.duration > 0 { progress(t) }
+                if let t = m.track, !m.lyrics.isEmpty { lyric(t, .callout) }
             }
         }
+    }
+
+    // The line being sung now.
+    func lyric(_ t: Track, _ font: Font) -> some View {
+        TimelineView(.periodic(from: .now, by: 0.5)) { c in
+            let line = lyricLine(m.lyrics, elapsed(t, c.date))
+            Text(line.isEmpty ? "♪" : line).font(font).lineLimit(1).foregroundStyle(.white.opacity(0.85))
+                .id(line).transition(.opacity.combined(with: .move(edge: .bottom)))
+                .animation(.easeInOut(duration: 0.3), value: line)
+        }
+        .frame(height: 22).clipped()
     }
 
     func art(_ size: CGFloat, _ radius: CGFloat) -> some View {
@@ -946,7 +1180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Lock screen card, centered between the clock and the user picture. Its space is always shown,
         // so the window stays transparent and click-through unless the screen is locked.
-        lockPanel = NSPanel(contentRect: NSRect(x: f.midX - 220, y: f.midY - 220, width: 440, height: 400),
+        lockPanel = NSPanel(contentRect: NSRect(x: f.midX - 220, y: f.midY - 250, width: 440, height: 460),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         lockPanel.backgroundColor = .clear
         lockPanel.isOpaque = false
@@ -969,6 +1203,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Poll the mouse instead of tracking areas so the panel can stay click-through while collapsed.
         Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.hover() }
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.model.tick() }
+        Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.model.loadCalendar() }
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.readBanner() }
+        model.loadCalendar()
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.model.refresh()
             self?.model.loadDevices()
@@ -987,21 +1224,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lockPanel.ignoresMouseEvents = !(model.locked && model.track != nil)
         guard model.snap == nil else { return }
         let mouse = NSEvent.mouseLocation
-        // Files dragged up to the notch open the shelf so they can be dropped.
-        if NSEvent.pressedMouseButtons & 1 == 1, NSPasteboard(name: .drag).changeCount != dragCount, model.page == nil,
+        let pressed = NSEvent.pressedMouseButtons & 1 == 1
+        // Files dragged up to the notch open the drop menu.
+        if pressed, !model.dropping, NSPasteboard(name: .drag).changeCount != dragCount, model.page == nil,
            rect(CGSize(width: notch.width + 80, height: notch.height + 30)).contains(mouse) {
-            model.expanded = true
-            model.page = .shelf
+            model.expanded = false
+            model.dropping = true
             panel.ignoresMouseEvents = false
+            return
+        }
+        if model.dropping {
+            // Let a drop finish before closing; close if the drag ended or left.
+            if !pressed || !rect(model.size).insetBy(dx: -40, dy: -40).contains(mouse) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [self] in
+                    if NSEvent.pressedMouseButtons & 1 == 0 || !rect(model.size).insetBy(dx: -40, dy: -40).contains(NSEvent.mouseLocation) {
+                        model.dropping = false
+                        panel.ignoresMouseEvents = !model.expanded
+                    }
+                }
+            }
             return
         }
         let want = rect(model.size).insetBy(dx: -4, dy: -4).contains(mouse)
         guard want != model.expanded else { return }
         model.expanded = want
-        model.page = want && model.track != nil ? .media : nil
+        model.page = want ? model.hoverPage : nil
         panel.ignoresMouseEvents = !want
         if want { model.refresh() }
         else if panel.isKeyWindow { NSWorkspace.shared.frontmostApplication?.activate() }  // give typing back
+    }
+
+    var lastBanner = ""
+
+    // Mirror a new notification banner in the notch, with the sending app's icon.
+    func readBanner() {
+        guard tap != nil else { return }  // needs Accessibility, like the event tap
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let b = Banners.current()
+            DispatchQueue.main.async {
+                guard let self, let b else { self?.lastBanner = ""; return }
+                let key = "\(b.app)|\(b.title)|\(b.body)"
+                guard key != self.lastBanner else { return }
+                self.lastBanner = key
+                let icon = NSWorkspace.shared.runningApplications.first { $0.localizedName == b.app }?.icon
+                let who = b.app.isEmpty ? b.title : b.app, what = b.app.isEmpty ? b.body : [b.title, b.body].filter { !$0.isEmpty }.joined(separator: " · ")
+                self.model.showNotice("bell.fill", who, what, image: icon, seconds: 6)
+            }
+        }
     }
 
     // Window snap: drag any window to the top of the screen, let go over a layout.
@@ -1093,6 +1362,11 @@ if CommandLine.arguments.contains("--selftest") {
     precondition(p.remaining(Date(timeIntervalSince1970: 40)) == 60 && p.remaining(Date(timeIntervalSince1970: 200)) == 0)
     p.end = nil
     precondition(p.remaining(Date()) == 25 * 60)
+    let ls = parseLRC("[00:01.50] one\n[01:02.00] two\nno stamp\n[00:03.00]")
+    precondition(ls.count == 3 && ls[2].time == 62 && lyricLine(ls, 2) == "one" && lyricLine(ls, 0) == "" && lyricLine(ls, 4) == "" && lyricLine(ls, 70) == "two")
+    precondition(banner("WhatsApp, Nora, Where are you?", ["Nora", "Where are you?"])! == ("WhatsApp", "Nora", "Where are you?"))
+    precondition(banner("Mail, Ali, Hi there", [])! == ("Mail", "Ali", "Hi there"))
+    precondition(banner("", []) == nil)
     print("selftest ok")
     exit(0)
 }

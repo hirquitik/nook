@@ -25,8 +25,14 @@ New in v2, as pages you switch with the icons on each side of the camera:
   ([Open-Meteo](https://open-meteo.com), no account needed).
 - **Focus timer.** 25 minutes of focus, 5 minutes of break, with a sound and a pop-up when each ends.
 - **Notes.** A scratchpad that is kept between launches.
-- **Shelf.** Drag files onto the notch to keep them there. Drag them back out when you need them,
-  AirDrop them, or zip them.
+- **Drop menu.** Drag files to the notch and drop them on Shelf, iCloud Drive, AirDrop,
+  Open (default app), Zip or Trash.
+- **Shelf.** Files kept in the notch. Drag them back out when you need them.
+- **Always-on notch.** While closed, the notch shows what is going on at its sides: the song
+  playing, the focus timer, notifications, events starting in 10 minutes, and Bluetooth devices
+  connecting. Hover it to open the matching page.
+- **Lyrics.** The line being sung shows under the player and on the lock screen
+  ([LRCLIB](https://lrclib.net), free; songs it doesn't know show no lyrics).
 - **Bluetooth.** Battery levels of connected devices, with a pop-up when one connects or runs low.
 - **System.** Live CPU, memory and disk use.
 - **Window snap.** Drag any window to the top of the screen and let go over a layout:
@@ -98,6 +104,8 @@ Turn Nook back on under **Privacy & Security → Accessibility** after each buil
 | Brightness | `DisplayServices` (private framework) |
 | Calendar and to-dos | EventKit |
 | Weather | CoreLocation and the Open-Meteo API |
+| Notifications | Reads Notification Center's banner through Accessibility (best effort) |
+| Lyrics | The LRCLIB API, sent the song title and artist |
 | Bluetooth | `system_profiler SPBluetoothDataType` every 5 seconds |
 | System | `host_statistics` (CPU, memory) and the volume's free space |
 | Window snap | A mouse monitor and the Accessibility API to move the window |
